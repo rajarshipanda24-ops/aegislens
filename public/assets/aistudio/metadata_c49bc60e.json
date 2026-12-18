@@ -1,0 +1,6 @@
+{
+  "name": "AegisLens",
+  "description": "URL and PDF malware inspection platform with structural forensics, scan history, community reviews, issue reporting, and an interactive 3D security lattice background.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,3 +1,4 @@
+import { deflateSync } from 'node:zlib';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -86,6 +87,59 @@ endobj
   assert.equal(res.details?.keywordCounts.openAction, 1);
   assert.equal(res.details?.keywordCounts.launch, 1);
   assert.deepEqual(res.details?.extractedUris, ['http://198.51.100.2/dropper.exe']);
+});
+
+test('analyzePdfBuffer inflates FlateDecode streams to catch hidden JS and OpenAction payloads', () => {
+  const hiddenPayload = `<< /OpenAction << /S /JavaScript /JS (eval(unescape('%61%6c%65%72%74'))) >> >>`;
+  const compressed = deflateSync(Buffer.from(hiddenPayload, 'latin1'));
+  const prefix = Buffer.from(`%PDF-1.6\n1 0 obj\n<< /Type /ObjStm /Filter /FlateDecode /Length ${compressed.length} >>\nstream\n`, 'latin1');
+  const suffix = Buffer.from(`\nendstream\nendobj\n%%EOF`, 'latin1');
+  const pdfBytes = Buffer.concat([prefix, compressed, suffix]);
+
+  const res = analyzePdfBuffer(pdfBytes, 'compressed_exploit.pdf', 'deadcafe');
+  assert.equal(res.valid, true);
+  assert.equal(res.verdict, 'Malicious');
+  assert.ok(res.riskScore >= 60);
+  assert.ok(res.details?.keywordCounts.javascript && res.details.keywordCounts.javascript >= 2);
+  assert.equal(res.details?.keywordCounts.openAction, 1);
+});
+
+test('analyzePdfBuffer catches #XX hex-obfuscated PDF dictionaries and phishing URIs', () => {
+  const obfuscatedPdf = `%PDF-1.7
+1 0 obj
+<< /Type /Catalog /Op#65nAction 2 0 R >>
+endobj
+2 0 obj
+<< /S /J#61vaScript /J#53 (app.launchURL('https://xn--pple-43d.xyz/verify-account/login-update')) >>
+endobj
+%%EOF`;
+  const bytes = new TextEncoder().encode(obfuscatedPdf);
+  const res = analyzePdfBuffer(bytes, 'obfuscated_lure.pdf', 'cafe01');
+  assert.equal(res.valid, true);
+  assert.equal(res.verdict, 'Malicious');
+  assert.ok(res.signals.some((s) => s.id === 'pdf-hex-obfuscation'));
+  assert.ok(res.signals.some((s) => s.id === 'pdf-external-uris'));
+});
+
+test('analyzePdfBuffer never marks EmbeddedFile or phishing-lure PDFs as Safe', () => {
+  const phishingPdf = `%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Action /S /URI /URI (https://bit.ly/3xPhishCheck) >>
+endobj
+%%EOF`;
+  const phishRes = analyzePdfBuffer(new TextEncoder().encode(phishingPdf), 'docusign_review.pdf', '111');
+  assert.notEqual(phishRes.verdict, 'Safe');
+
+  const dropperPdf = `%PDF-1.4
+1 0 obj
+<< /Type /Filespec /F (invoice_patch.ps1) /EmbeddedFile 2 0 R >>
+endobj
+%%EOF`;
+  const dropRes = analyzePdfBuffer(new TextEncoder().encode(dropperPdf), 'patch.pdf', '222');
+  assert.equal(dropRes.verdict, 'Malicious');
 });
 
 test('analyzePdfBuffer rejects non-PDF files', () => {

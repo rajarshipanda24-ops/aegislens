@@ -1,3 +1,4 @@
+import { inflateRawSync, inflateSync } from 'node:zlib';
 import type {
   ForensicSignal,
   PdfForensics,
@@ -368,6 +369,170 @@ function extractPdfMetaField(content: string, field: string): string | undefined
   return cleaned || undefined;
 }
 
+const URL_SHORTENER_HOSTS = new Set([
+  'bit.ly',
+  'tinyurl.com',
+  't.co',
+  'rb.gy',
+  'cutt.ly',
+  'ow.ly',
+  'is.gd',
+  'rebrand.ly',
+  'shorturl.at',
+  'tiny.cc',
+  'qr.ae',
+  'short.io',
+]);
+
+const BENIGN_XML_SCHEMA_HOSTS = new Set([
+  'www.w3.org',
+  'schemas.openxmlformats.org',
+  'ns.adobe.com',
+  'purl.org',
+  'xmlpull.org',
+  'schemas.microsoft.com',
+]);
+
+const CRITICAL_PDF_NAMES = new Set([
+  '/javascript',
+  '/js',
+  '/openaction',
+  '/aa',
+  '/launch',
+  '/embeddedfile',
+  '/uri',
+  '/submitform',
+  '/gotor',
+  '/gotoe',
+  '/importdata',
+  '/richmedia',
+  '/xfa',
+  '/objstm',
+  '/acroform',
+]);
+
+function decodePdfHexNames(content: string): {
+  decoded: string;
+  obfuscatedCriticalNames: string[];
+} {
+  const obfuscatedCriticalNames: string[] = [];
+  const decoded = content.replace(/\/([A-Za-z0-9_.+-]*#[0-9a-fA-F]{2}[A-Za-z0-9_.+#-]*)/g, (full, body) => {
+    const cleanBody = body.replace(/#([0-9a-fA-F]{2})/g, (_m: string, hex: string) => {
+      const code = Number.parseInt(hex, 16);
+      return code >= 0x21 && code <= 0x7e ? String.fromCharCode(code) : '';
+    });
+    const decodedName = `/${cleanBody}`;
+    if (CRITICAL_PDF_NAMES.has(decodedName.toLowerCase())) {
+      obfuscatedCriticalNames.push(decodedName);
+    }
+    return decodedName;
+  });
+
+  return {
+    decoded,
+    obfuscatedCriticalNames: Array.from(new Set(obfuscatedCriticalNames)),
+  };
+}
+
+function decompressPdfStreams(bytes: Uint8Array, latin1: string): {
+  decompressedText: string;
+  decompressedCount: number;
+} {
+  const chunks: string[] = [];
+  let totalChars = 0;
+  let decompressedCount = 0;
+  const maxStreams = 120;
+  const maxTotalChars = 4 * 1024 * 1024;
+  const maxStreamBytes = 2 * 1024 * 1024;
+
+  const streamOpenRegex = /\bstream(?:\r\n|\n|\r)/g;
+  let match: RegExpExecArray | null;
+  let scanned = 0;
+
+  while ((match = streamOpenRegex.exec(latin1)) !== null) {
+    if (scanned >= maxStreams || totalChars >= maxTotalChars) break;
+    scanned++;
+
+    const dataStart = match.index + match[0].length;
+    const endIdx = latin1.indexOf('endstream', dataStart);
+    if (endIdx === -1) break;
+
+    let dataEnd = endIdx;
+    if (dataEnd > dataStart && latin1[dataEnd - 1] === '\n') dataEnd--;
+    if (dataEnd > dataStart && latin1[dataEnd - 1] === '\r') dataEnd--;
+
+    const len = dataEnd - dataStart;
+    streamOpenRegex.lastIndex = endIdx + 9;
+
+    if (len < 8 || len > maxStreamBytes) continue;
+
+    const slice = bytes.subarray(dataStart, dataEnd);
+    let inflated: Buffer | null = null;
+    try {
+      inflated = inflateSync(slice, { maxOutputLength: 2 * 1024 * 1024 });
+    } catch {
+      try {
+        inflated = inflateRawSync(slice, { maxOutputLength: 2 * 1024 * 1024 });
+      } catch {
+        inflated = null;
+      }
+    }
+
+    if (inflated && inflated.length > 0) {
+      decompressedCount++;
+      const text = new TextDecoder('latin1').decode(inflated);
+      const remaining = maxTotalChars - totalChars;
+      const clipped = text.length > remaining ? text.slice(0, remaining) : text;
+      chunks.push(clipped);
+      totalChars += clipped.length;
+    }
+  }
+
+  return {
+    decompressedText: chunks.join('\n'),
+    decompressedCount,
+  };
+}
+
+function extractPdfUris(corpus: string): string[] {
+  const uris = new Set<string>();
+
+  // Standard /URI (https://...)
+  for (const m of corpus.matchAll(/\/URI\s*\(\s*(https?:\/\/[^)\r\n]{4,300})\s*\)/gi)) {
+    uris.add(m[1].replace(/\\([()])/g, '$1'));
+  }
+
+  // Hex-encoded /URI <68747470...>
+  for (const m of corpus.matchAll(/\/URI\s*<([0-9a-fA-F\s]{8,600})>/gi)) {
+    const hex = m[1].replace(/\s+/g, '');
+    if (hex.length % 2 === 0) {
+      try {
+        const decoded = Buffer.from(hex, 'hex').toString('utf8').trim();
+        if (/^https?:\/\//i.test(decoded)) {
+          uris.add(decoded);
+        }
+      } catch {
+        // Ignore malformed hex string
+      }
+    }
+  }
+
+  // Bare URLs inside annotations, JS strings, /SubmitForm, /GoToR, or streams
+  for (const m of corpus.matchAll(/https?:\/\/[^\s()<>"'\[\]\\]{4,240}/gi)) {
+    const candidate = m[0].replace(/[.,;]+$/, '');
+    try {
+      const host = new URL(candidate).hostname.toLowerCase();
+      if (!BENIGN_XML_SCHEMA_HOSTS.has(host)) {
+        uris.add(candidate);
+      }
+    } catch {
+      // Ignore invalid URL fragment
+    }
+  }
+
+  return Array.from(uris).slice(0, 15);
+}
+
 export function analyzePdfBuffer(
   bytes: Uint8Array,
   filename: string,
@@ -406,156 +571,302 @@ export function analyzePdfBuffer(
   }
 
   const pdfVersion = headerMatch ? headerMatch[1] : 'Unknown';
-  const hasEofMarker = ascii.slice(-2048).includes('%%EOF');
+  const lastEofIdx = ascii.lastIndexOf('%%EOF');
+  const hasEofMarker = lastEofIdx !== -1 && lastEofIdx >= Math.max(0, ascii.length - 4096);
+  const trailingAfterEof = lastEofIdx !== -1 ? ascii.length - (lastEofIdx + 5) : 0;
   const entropy = computeShannonEntropy(bytes);
   const objectCount = countToken(ascii, /\b\d+\s+\d+\s+obj\b/g);
   const streamCount = countToken(ascii, /\bstream\b/g);
 
+  const { decompressedText } = decompressPdfStreams(bytes, ascii);
+  const combinedRaw = decompressedText ? `${ascii}\n${decompressedText}` : ascii;
+  const { decoded: corpus, obfuscatedCriticalNames } = decodePdfHexNames(combinedRaw);
+
   const keywordCounts = {
-    javascript: countToken(ascii, /\/JavaScript\b/g) + countToken(ascii, /\/JS\b/g),
-    openAction: countToken(ascii, /\/OpenAction\b/g),
-    additionalActions: countToken(ascii, /\/AA\b/g),
-    launch: countToken(ascii, /\/Launch\b/g),
-    embeddedFile: countToken(ascii, /\/EmbeddedFile\b/g),
-    uri: countToken(ascii, /\/URI\b/g),
-    acroForm: countToken(ascii, /\/AcroForm\b/g),
-    xfa: countToken(ascii, /\/XFA\b/g),
-    objStm: countToken(ascii, /\/ObjStm\b/g),
-    encrypt: countToken(ascii, /\/Encrypt\b/g),
-    richMedia: countToken(ascii, /\/RichMedia\b/g),
+    javascript: countToken(corpus, /\/JavaScript\b/g) + countToken(corpus, /\/JS\b/g),
+    openAction: countToken(corpus, /\/OpenAction\b/g),
+    additionalActions: countToken(corpus, /\/AA\b/g),
+    launch: countToken(corpus, /\/Launch\b/g),
+    embeddedFile: countToken(corpus, /\/EmbeddedFile\b/g),
+    uri: countToken(corpus, /\/URI\b/g),
+    acroForm: countToken(corpus, /\/AcroForm\b/g),
+    xfa: countToken(corpus, /\/XFA\b/g),
+    objStm: countToken(corpus, /\/ObjStm\b/g),
+    encrypt: countToken(corpus, /\/Encrypt\b/g),
+    richMedia: countToken(corpus, /\/RichMedia\b/g),
   };
 
-  const uriMatches = Array.from(
-    ascii.matchAll(/\/URI\s*\((https?:\/\/[^)\s]{4,180})\)/gi)
-  ).map((m) => m[1]);
-  const extractedUris = Array.from(new Set(uriMatches)).slice(0, 12);
+  const remoteActionCount =
+    countToken(corpus, /\/SubmitForm\b/g) +
+    countToken(corpus, /\/GoToR\b/g) +
+    countToken(corpus, /\/GoToE\b/g) +
+    countToken(corpus, /\/ImportData\b/g);
+
+  const jbig2Count = countToken(corpus, /\/JBIG2Decode\b/g);
+  const extractedUris = extractPdfUris(corpus);
 
   const signals: ForensicSignal[] = [];
   let score = 0;
 
   if (!hasEofMarker) {
-    score += 12;
+    score += 14;
     signals.push({
       id: 'pdf-missing-eof',
       category: 'Container Integrity',
       indicator: 'Missing %%EOF Trailer',
       severity: 'low',
       detail: 'PDF lacks a standard %%EOF trailer in the final bytes, suggesting truncation or appended payload.',
-      weight: 12,
+      weight: 14,
+    });
+  } else if (trailingAfterEof > 512) {
+    score += 26;
+    signals.push({
+      id: 'pdf-trailing-payload',
+      category: 'Polyglot / Appended Data',
+      indicator: `Trailing Data (${trailingAfterEof} bytes after %%EOF)`,
+      severity: 'medium',
+      detail: 'Substantial data is appended past the %%EOF marker, a common indicator of polyglot or smuggled payloads.',
+      weight: 26,
+    });
+  }
+
+  if (obfuscatedCriticalNames.length > 0) {
+    score += 28;
+    signals.push({
+      id: 'pdf-hex-obfuscation',
+      category: 'Evasion Technique',
+      indicator: `Hex-Encoded Dictionary Names (${obfuscatedCriticalNames.slice(0, 4).join(', ')})`,
+      severity: 'high',
+      detail: 'Uses #XX hex escapes inside PDF dictionary names to evade naive signature scanners.',
+      weight: 28,
     });
   }
 
   if (keywordCounts.launch > 0) {
-    score += 45;
+    const hasShellIndicators = /\b(cmd\.exe|powershell|pwsh|wscript|cscript|mshta|rundll32|regsvr32|bash|sh\s+-c)\b|\.(exe|bat|cmd|ps1|vbs|hta|scr)\b/i.test(
+      corpus
+    );
+    const weight = hasShellIndicators || keywordCounts.openAction > 0 || keywordCounts.additionalActions > 0 ? 62 : 48;
+    score += weight;
     signals.push({
       id: 'pdf-launch-action',
       category: 'Execution Vector',
       indicator: `/Launch Action (${keywordCounts.launch})`,
       severity: 'critical',
       detail: 'Contains /Launch dictionary capable of invoking OS executables or shell commands.',
-      weight: 45,
+      weight,
     });
   }
 
   if (keywordCounts.javascript > 0) {
-    const weight = keywordCounts.javascript > 2 ? 38 : 30;
+    const weight = keywordCounts.javascript > 2 ? 52 : 45;
     score += weight;
     signals.push({
       id: 'pdf-javascript',
       category: 'Active Scripting',
       indicator: `/JavaScript / /JS (${keywordCounts.javascript})`,
       severity: 'high',
-      detail: 'Embedded JavaScript actions found inside document objects.',
+      detail: 'Embedded JavaScript actions found inside document or decompressed object streams.',
       weight,
+    });
+  }
+
+  const jsExploitMatches = corpus.match(
+    /\b(eval\s*\(|unescape\s*\(|String\.fromCharCode|app\.launchURL|util\.printf|Collab\.|exportDataObject|getAnnots|this\.submitForm|new\s+Function)\b/gi
+  );
+  if (jsExploitMatches && jsExploitMatches.length > 0) {
+    const uniqueOps = Array.from(new Set(jsExploitMatches.map((m) => m.replace(/\s*\($/, '')))).slice(0, 4);
+    const weight = keywordCounts.javascript > 0 ? 28 : 42;
+    score += weight;
+    signals.push({
+      id: 'pdf-js-exploit-primitives',
+      category: 'Script Behavior',
+      indicator: `Scripting Primitives (${uniqueOps.join(', ')})`,
+      severity: 'critical',
+      detail: 'Detected dynamic evaluation, shellcode decoding, or Reader API abuse primitives inside document streams.',
+      weight,
+    });
+  }
+
+  const shellDropperMatches = corpus.match(
+    /(?:This program cannot be run in DOS mode|powershell(?:\.exe)?\s+[^\n]{0,80}(?:-enc|-encodedcommand|downloadstring|invoke-expression|\biex\b|webclient)|cmd\.exe\s+\/c|mshta\s+https?:|certutil\s+-urlcache|regsvr32\s+\/s)/gi
+  );
+  if (shellDropperMatches && shellDropperMatches.length > 0) {
+    score += 58;
+    signals.push({
+      id: 'pdf-shell-dropper',
+      category: 'Payload Dropper',
+      indicator: `Embedded Shell / Binary Signature (${shellDropperMatches.length})`,
+      severity: 'critical',
+      detail: 'Detected embedded executable PE headers or OS command-stager payloads inside PDF streams.',
+      weight: 58,
     });
   }
 
   if (keywordCounts.openAction > 0 || keywordCounts.additionalActions > 0) {
     const totalAuto = keywordCounts.openAction + keywordCounts.additionalActions;
-    const weight = keywordCounts.javascript > 0 ? 25 : 18;
+    const hasActiveTriggerTarget =
+      keywordCounts.javascript > 0 ||
+      keywordCounts.launch > 0 ||
+      remoteActionCount > 0 ||
+      extractedUris.length > 0;
+    const weight = hasActiveTriggerTarget ? 35 : 28;
     score += weight;
     signals.push({
       id: 'pdf-auto-action',
       category: 'Trigger Mechanism',
       indicator: `/OpenAction & /AA (${totalAuto})`,
-      severity: weight >= 25 ? 'high' : 'medium',
+      severity: weight >= 35 ? 'high' : 'medium',
       detail: 'Document defines automatic triggers that execute when the PDF opens or pages change.',
       weight,
     });
   }
 
   if (keywordCounts.embeddedFile > 0) {
-    score += 22;
+    const hasSuspiciousAttachmentName = /\.(exe|dll|bat|cmd|ps1|vbs|js|jse|hta|scr|lnk|iso|img|jar|zip|rar|7z)\b/i.test(
+      corpus
+    );
+    const weight = hasSuspiciousAttachmentName ? 62 : 32;
+    score += weight;
     signals.push({
       id: 'pdf-embedded-file',
       category: 'Embedded Dropper',
       indicator: `/EmbeddedFile (${keywordCounts.embeddedFile})`,
-      severity: 'high',
-      detail: 'Contains embedded file streams that may conceal secondary binaries or scripts.',
-      weight: 22,
+      severity: hasSuspiciousAttachmentName ? 'critical' : 'high',
+      detail: hasSuspiciousAttachmentName
+        ? 'Contains embedded file streams referencing executable or archive dropper filenames.'
+        : 'Contains embedded file streams that may conceal secondary binaries or scripts.',
+      weight,
+    });
+  }
+
+  if (remoteActionCount > 0) {
+    const hasSmbUnc = /(?:smb:\/\/|file:\/\/|\\\\\\\\[a-z0-9_.-]+\\\\)/i.test(corpus);
+    const weight = hasSmbUnc ? 50 : 34;
+    score += weight;
+    signals.push({
+      id: 'pdf-remote-action',
+      category: 'External Exfiltration',
+      indicator: `Remote / Form Action (${remoteActionCount})`,
+      severity: hasSmbUnc ? 'critical' : 'high',
+      detail: hasSmbUnc
+        ? 'Contains remote GoTo/SubmitForm action referencing UNC/SMB shares capable of NTLM credential leakage.'
+        : 'Contains /SubmitForm, /GoToR, /GoToE, or /ImportData actions capable of external data exfiltration.',
+      weight,
     });
   }
 
   if (keywordCounts.xfa > 0 || keywordCounts.richMedia > 0) {
-    score += 18;
+    score += 26;
     signals.push({
       id: 'pdf-xfa-richmedia',
       category: 'Parser Surface',
       indicator: `/XFA (${keywordCounts.xfa}) · /RichMedia (${keywordCounts.richMedia})`,
       severity: 'medium',
       detail: 'Uses legacy XFA XML forms or RichMedia objects often targeted by reader exploits.',
+      weight: 26,
+    });
+  }
+
+  if (jbig2Count > 0) {
+    score += 20;
+    signals.push({
+      id: 'pdf-jbig2',
+      category: 'Parser Surface',
+      indicator: `/JBIG2Decode (${jbig2Count})`,
+      severity: 'medium',
+      detail: 'Uses JBIG2 image compression decoder associated with historical memory-corruption exploits.',
+      weight: 20,
+    });
+  }
+
+  if (keywordCounts.acroForm > 0 && (keywordCounts.javascript > 0 || remoteActionCount > 0 || keywordCounts.xfa > 0)) {
+    score += 18;
+    signals.push({
+      id: 'pdf-active-acroform',
+      category: 'Interactive Form',
+      indicator: `/AcroForm (${keywordCounts.acroForm})`,
+      severity: 'medium',
+      detail: 'Interactive AcroForm combined with scripting, XFA, or external submission actions.',
       weight: 18,
     });
   }
 
   if (keywordCounts.objStm > 0) {
-    score += 8;
+    score += 6;
     signals.push({
       id: 'pdf-objstm',
       category: 'Stream Structure',
       indicator: `/ObjStm (${keywordCounts.objStm})`,
       severity: 'low',
-      detail: 'Compressed object streams present; can hide secondary dictionaries from naive scanners.',
-      weight: 8,
+      detail: 'Compressed object streams present; inspected after zlib inflation.',
+      weight: 6,
     });
   }
 
   if (keywordCounts.encrypt > 0) {
-    score += 15;
+    score += 16;
     signals.push({
       id: 'pdf-encrypt',
       category: 'Obfuscation',
       indicator: `/Encrypt (${keywordCounts.encrypt})`,
       severity: 'medium',
       detail: 'Encrypted PDF dictionaries prevent full static inspection of inner streams.',
-      weight: 15,
+      weight: 16,
     });
   }
 
   if (extractedUris.length > 0) {
-    const uriWeight = extractedUris.some((u) => /\.(exe|ps1|bat|scr|zip)/i.test(u))
-      ? 24
-      : 8;
+    let maxUriRisk = 0;
+    let shortenerFound = false;
+    let highRiskTarget: string | null = null;
+
+    for (const uri of extractedUris) {
+      const urlCheck = analyzeUrlStructure(uri);
+      if (urlCheck.valid) {
+        if (urlCheck.riskScore > maxUriRisk) {
+          maxUriRisk = urlCheck.riskScore;
+          highRiskTarget = uri;
+        }
+        if (urlCheck.details && URL_SHORTENER_HOSTS.has(urlCheck.details.hostname)) {
+          shortenerFound = true;
+          highRiskTarget = highRiskTarget || uri;
+        }
+      }
+    }
+
+    let uriWeight = 6;
+    let uriSeverity: ForensicSignal['severity'] = 'low';
+    if (maxUriRisk >= 55) {
+      uriWeight = 52;
+      uriSeverity = 'critical';
+    } else if (maxUriRisk >= 25 || shortenerFound) {
+      uriWeight = 32;
+      uriSeverity = 'high';
+    }
+
     score += uriWeight;
     signals.push({
       id: 'pdf-external-uris',
       category: 'Outbound Links',
       indicator: `${extractedUris.length} Embedded URI${extractedUris.length > 1 ? 's' : ''}`,
-      severity: uriWeight >= 20 ? 'high' : 'low',
-      detail: `Document references external endpoints: ${extractedUris.slice(0, 3).join(', ')}`,
+      severity: uriSeverity,
+      detail: highRiskTarget && uriWeight >= 30
+        ? `Document embeds high-risk external link (${highRiskTarget}) among ${extractedUris.length} extracted endpoint${extractedUris.length > 1 ? 's' : ''}.`
+        : `Document references external endpoints: ${extractedUris.slice(0, 3).join(', ')}`,
       weight: uriWeight,
     });
   }
 
   if (entropy > 7.45) {
-    score += 12;
+    score += 14;
     signals.push({
       id: 'pdf-high-entropy',
       category: 'Byte Distribution',
       indicator: `High Stream Entropy (${entropy} bits/byte)`,
       severity: 'medium',
       detail: 'Elevated Shannon entropy suggests densely packed, encrypted, or obfuscated stream data.',
-      weight: 12,
+      weight: 14,
     });
   }
 
@@ -623,8 +934,9 @@ export function mergeThreatIntelVerdict(
     };
   }
 
-  if (intel.status === 'clean' && intel.stats && intel.stats.suspicious >= 2) {
-    const elevatedScore = Math.min(100, Math.max(baseScore, 35));
+  if (intel.status === 'clean' && intel.stats && intel.stats.suspicious >= 1) {
+    const minScore = intel.stats.suspicious >= 2 ? 40 : 30;
+    const elevatedScore = Math.min(100, Math.max(baseScore, minScore));
     const weight = Math.max(15, elevatedScore - baseScore);
     const suspiciousSignal: ForensicSignal = {
       id: 'intel-threat-suspicious',

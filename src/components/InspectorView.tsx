@@ -523,9 +523,13 @@ export default function InspectorView({
                   {activeReport.threatIntel.status === 'matched'
                     ? 'Match Found'
                     : activeReport.threatIntel.status === 'clean'
-                      ? activeReport.threatIntel.stats && activeReport.threatIntel.stats.suspicious > 0
-                        ? 'Suspicious Flags'
-                        : 'Clean Record'
+                      ? activeReport.threatIntel.stats
+                        ? activeReport.threatIntel.stats.suspicious > 0
+                          ? 'Suspicious Flags'
+                          : 'Clean Record'
+                        : activeReport.threatIntel.configured
+                          ? 'Unindexed Hash'
+                          : 'Local Only'
                       : threatIntelConfigured
                         ? 'Lookup Unavailable'
                         : 'Key Not Set'}
